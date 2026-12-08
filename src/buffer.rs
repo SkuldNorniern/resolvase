@@ -6,6 +6,9 @@ use crate::history::{History, HistoryLimit};
 use crate::piece_tree::Tree;
 use crate::{Error, Revision, TextSnapshot};
 
+/// changes between automatic piece merges.
+const COMPACT_EVERY: usize = 4096;
+
 /// a state of a buffer's history, from [`TextBuffer::save_point`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavePoint(u64);
@@ -15,6 +18,8 @@ pub struct SavePoint(u64);
 pub struct TextBuffer {
     text: TextSnapshot,
     history: History,
+    /// changes applied since the pieces were last merged.
+    since_compact: usize,
 }
 
 impl TextBuffer {
@@ -33,6 +38,7 @@ impl TextBuffer {
         Self {
             text,
             history: History::default(),
+            since_compact: 0,
         }
     }
 
@@ -60,6 +66,20 @@ impl TextBuffer {
 
     pub fn line_count(&self) -> usize {
         self.text.line_count()
+    }
+
+    /// merges adjacent small pieces, which long typing sessions leave
+    /// behind. text, revision, history and snapshots stay as they are. it
+    /// also runs by itself every few thousand changes.
+    pub fn compact(&mut self) {
+        self.text.tree.compact();
+        self.since_compact = 0;
+    }
+
+    /// pieces the text is held in, for telling when [`TextBuffer::compact`]
+    /// would help.
+    pub fn piece_count(&self) -> usize {
+        self.text.tree.piece_count()
     }
 
     /// starts a group of edits that commit as one undo step.
@@ -159,6 +179,10 @@ impl TextBuffer {
         for change in &changes {
             self.text.tree.delete(change.range.clone());
             self.text.tree.insert(change.range.start, &change.inserted);
+        }
+        self.since_compact += changes.len();
+        if self.since_compact >= COMPACT_EVERY {
+            self.compact();
         }
         self.text.revision = before.next();
         ChangeSet {
@@ -753,5 +777,94 @@ mod tests {
             assert_eq!(buffer.line_count(), model.matches('\n').count() + 1);
             buffer.text().tree.check();
         }
+    }
+
+    fn scatter_typing(buffer: &mut TextBuffer, model: &mut String, rng: &mut Rng, n: usize) {
+        const BITS: [&str; 5] = ["a", "가", "\n", "xy", "é"];
+        for _ in 0..n {
+            let at = boundary(model, rng.below(model.len() + 1));
+            if rng.below(4) == 0 && at < model.len() {
+                let end = boundary(model, (at + rng.below(6)).min(model.len()));
+                model.replace_range(at..end, "");
+                buffer.delete(at..end).unwrap();
+            } else {
+                let text = BITS[rng.below(BITS.len())];
+                model.insert_str(at, text);
+                buffer.insert(at, text).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn compact_cuts_pieces_and_keeps_text_snapshots_and_history() {
+        for seed in 1..=6u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+            let mut model = "lorem ipsum dolor\n".repeat(1200);
+            let mut buffer = TextBuffer::from_text(&model);
+            scatter_typing(&mut buffer, &mut model, &mut rng, 3000);
+            let old_text = model.clone();
+            let old_snap = buffer.snapshot();
+            let old_snap_pieces = old_snap.tree.piece_count();
+            let rev = buffer.revision();
+            let before = buffer.piece_count();
+            buffer.compact();
+            let after = buffer.piece_count();
+            assert!(after * 2 < before, "seed {seed}: {before} -> {after}");
+            println!("seed {seed}: {before} pieces -> {after}");
+            assert_eq!(buffer.text().to_string(), model);
+            assert_eq!(buffer.revision(), rev);
+            buffer.text().tree.check();
+            // the snapshot from before still has its own text and pieces
+            assert_eq!(old_snap.to_string(), old_text);
+            assert_eq!(old_snap.tree.piece_count(), old_snap_pieces);
+            // edits keep working on the merged tree, and undo walks back through it
+            scatter_typing(&mut buffer, &mut model, &mut rng, 500);
+            assert_eq!(buffer.text().to_string(), model);
+            buffer.text().tree.check();
+            for line in 0..buffer.line_count() {
+                let start = buffer.text().line_start(line).unwrap();
+                let want = model
+                    .split('\n')
+                    .take(line)
+                    .map(|l| l.len() + 1)
+                    .sum::<usize>();
+                assert_eq!(start, want);
+            }
+            while buffer.undo().is_some() {}
+            assert_eq!(
+                buffer.text().to_string(),
+                "lorem ipsum dolor\n".repeat(1200)
+            );
+        }
+    }
+
+    #[test]
+    fn pieces_merge_by_themselves_after_enough_changes() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut model = "lorem ipsum dolor\n".repeat(1200);
+        let mut buffer = TextBuffer::from_text(&model);
+        // one char per change, so the count reaches the limit exactly
+        for _ in 0..COMPACT_EVERY - 1 {
+            let at = boundary(&model, rng.below(model.len() + 1));
+            model.insert(at, 'a');
+            buffer.insert(at, "a").unwrap();
+        }
+        let before = buffer.piece_count();
+        let at = boundary(&model, rng.below(model.len() + 1));
+        model.insert(at, 'a');
+        buffer.insert(at, "a").unwrap();
+        assert!(buffer.piece_count() * 2 < before);
+        assert_eq!(buffer.text().to_string(), model);
+    }
+
+    #[test]
+    fn compact_on_a_clean_buffer_changes_nothing() {
+        let mut buffer = TextBuffer::from_text(&"x".repeat(5000));
+        let pieces = buffer.piece_count();
+        buffer.compact();
+        assert_eq!(buffer.piece_count(), pieces);
+        let mut empty = TextBuffer::new();
+        empty.compact();
+        assert_eq!(empty.piece_count(), 0);
     }
 }

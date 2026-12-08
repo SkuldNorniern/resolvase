@@ -106,6 +106,85 @@ fn cut_pieces(source: Arc<str>, pieces: &mut Vec<Piece>) {
     }
 }
 
+/// pieces shorter than this are candidates for merging.
+const PIECE_SMALL: usize = 256;
+/// a merged piece stays within this many bytes.
+const PIECE_MERGED: usize = 512;
+
+/// merges runs of adjacent small pieces. none when nothing merges.
+fn merge_small(pieces: &[Piece]) -> Option<Vec<Piece>> {
+    let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut run: Vec<&Piece> = Vec::new();
+    let mut run_len = 0;
+    fn flush(run: &mut Vec<&Piece>, out: &mut Vec<Piece>) {
+        match run.as_slice() {
+            [] => {}
+            [one] => out.push((*one).clone()),
+            [first, rest @ ..] => {
+                // slices of one source that touch need no copy
+                let mut end = first.start + first.len;
+                let touching = rest.iter().all(|p| {
+                    let ok = Arc::ptr_eq(&p.source, &first.source) && p.start == end;
+                    end = p.start + p.len;
+                    ok
+                });
+                if touching {
+                    out.push(Piece::new(
+                        first.source.clone(),
+                        first.start,
+                        end - first.start,
+                    ));
+                } else {
+                    let text: String = run.iter().map(|p| p.text()).collect();
+                    let len = text.len();
+                    out.push(Piece::new(Arc::from(text), 0, len));
+                }
+            }
+        }
+        run.clear();
+    }
+    for piece in pieces {
+        if piece.len >= PIECE_SMALL || run_len + piece.len > PIECE_MERGED {
+            flush(&mut run, &mut out);
+            run_len = 0;
+        }
+        if piece.len >= PIECE_SMALL {
+            out.push(piece.clone());
+        } else {
+            run.push(piece);
+            run_len += piece.len;
+        }
+    }
+    flush(&mut run, &mut out);
+    (out.len() < pieces.len()).then_some(out)
+}
+
+/// the node with its small pieces merged, or none when it has nothing to merge.
+fn compacted(node: &Arc<Node>) -> Option<Arc<Node>> {
+    match &node.kind {
+        Kind::Leaf(pieces) => merge_small(pieces).map(|p| Arc::new(Node::leaf(p))),
+        Kind::Inner(children) => {
+            let new: Vec<Option<Arc<Node>>> = children.iter().map(compacted).collect();
+            if new.iter().all(Option::is_none) {
+                return None;
+            }
+            let children = children
+                .iter()
+                .zip(new)
+                .map(|(old, new)| new.unwrap_or_else(|| old.clone()))
+                .collect();
+            Some(Arc::new(Node::inner(children)))
+        }
+    }
+}
+
+fn count_pieces(node: &Node) -> usize {
+    match &node.kind {
+        Kind::Leaf(pieces) => pieces.len(),
+        Kind::Inner(children) => children.iter().map(|c| count_pieces(c)).sum(),
+    }
+}
+
 /// splits items into the fewest groups of at most `max`, sizes kept even.
 fn split_even<T>(mut items: Vec<T>, max: usize) -> Vec<Vec<T>> {
     let groups = items.len().div_ceil(max).max(1);
@@ -213,6 +292,18 @@ impl Tree {
         Self {
             root: Arc::new(level.pop().expect("one node left")),
         }
+    }
+
+    /// merges adjacent small pieces. the text stays the same, and trees
+    /// cloned before keep their own pieces.
+    pub fn compact(&mut self) {
+        if let Some(root) = compacted(&self.root) {
+            self.root = root;
+        }
+    }
+
+    pub fn piece_count(&self) -> usize {
+        count_pieces(&self.root)
     }
 
     pub fn summary(&self) -> Summary {
