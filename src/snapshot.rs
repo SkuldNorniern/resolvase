@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
@@ -312,35 +313,43 @@ pub struct Lines<'a> {
     done: bool,
 }
 
-impl Iterator for Lines<'_> {
-    type Item = (usize, String);
+impl<'a> Iterator for Lines<'a> {
+    type Item = (usize, Cow<'a, str>);
 
-    fn next(&mut self) -> Option<(usize, String)> {
+    fn next(&mut self) -> Option<(usize, Cow<'a, str>)> {
         if self.done {
             return None;
         }
         let start = self.at;
-        let mut line = String::new();
+        // stays none while the line sits inside one piece
+        let mut owned: Option<String> = None;
         loop {
             if self.rest.is_empty() {
                 match self.chunks.next() {
                     Some(chunk) => self.rest = chunk,
                     None => {
                         self.done = true;
-                        return Some((start, line));
+                        return Some((start, owned.map_or(Cow::Borrowed(""), Cow::Owned)));
                     }
                 }
             }
-            match self.rest.find('\n') {
+            let rest = self.rest;
+            match rest.find('\n') {
                 Some(i) => {
-                    line.push_str(&self.rest[..i]);
-                    self.rest = &self.rest[i + 1..];
+                    self.rest = &rest[i + 1..];
                     self.at += i + 1;
+                    let line = match owned {
+                        Some(mut line) => {
+                            line.push_str(&rest[..i]);
+                            Cow::Owned(line)
+                        }
+                        None => Cow::Borrowed(&rest[..i]),
+                    };
                     return Some((start, line));
                 }
                 None => {
-                    line.push_str(self.rest);
-                    self.at += self.rest.len();
+                    owned.get_or_insert_with(String::new).push_str(rest);
+                    self.at += rest.len();
                     self.rest = "";
                 }
             }
@@ -565,12 +574,16 @@ mod tests {
     fn lines_match_line_ranges() {
         for text in ["", "a", "a\n", "\n\n", "one\ntwo\r\nthree", "가\n나다\n"] {
             let s = snap(text);
-            let walked: Vec<(usize, String)> = s.lines().collect();
+            let walked: Vec<(usize, Cow<str>)> = s.lines().collect();
             assert_eq!(walked.len(), s.line_count(), "{text:?}");
             for (line, (start, got)) in walked.iter().enumerate() {
                 let range = s.line_range(line).unwrap();
                 assert_eq!(*start, range.start, "{text:?} line {line}");
-                assert_eq!(got, &s.slice(range).unwrap(), "{text:?} line {line}");
+                assert_eq!(
+                    got.as_ref(),
+                    s.slice(range).unwrap(),
+                    "{text:?} line {line}"
+                );
             }
             assert_eq!(String::from(&s), text);
         }
@@ -582,7 +595,10 @@ mod tests {
         assert_eq!(s.lines().count(), s.line_count());
         let (start, last_full) = s.lines().nth(2999).unwrap();
         assert_eq!(start, s.line_start(2999).unwrap());
-        assert_eq!(last_full, s.slice(s.line_range(2999).unwrap()).unwrap());
+        assert_eq!(
+            last_full.as_ref(),
+            s.slice(s.line_range(2999).unwrap()).unwrap()
+        );
         assert_eq!(String::from(&s), big);
     }
 
@@ -627,5 +643,38 @@ mod tests {
             s.slice(0..10),
             Err(Error::OutOfBounds { offset: 10, len: 9 })
         );
+    }
+
+    /// a ~200 MB text, ~3M lines.
+    fn huge() -> String {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut text = String::with_capacity(210_000_000);
+        let mut n = 0u64;
+        while text.len() < 200_000_000 {
+            let width = 20 + rng.below(90);
+            text.push_str(&format!("{n:08} "));
+            for _ in 0..width {
+                text.push((b'a' + rng.below(26) as u8) as char);
+            }
+            text.push('\n');
+            n += 1;
+        }
+        text
+    }
+
+    #[test]
+    #[ignore = "timing, run with --release --ignored --nocapture"]
+    fn time_lines_on_a_huge_text() {
+        let text = huge();
+        let started = std::time::Instant::now();
+        let s = snap(&text);
+        println!("build {:?}, {} lines", started.elapsed(), s.line_count());
+        let started = std::time::Instant::now();
+        let (mut count, mut bytes) = (0usize, 0usize);
+        for (_, line) in s.lines() {
+            count += 1;
+            bytes += line.len();
+        }
+        println!("walk {count} lines, {bytes} bytes: {:?}", started.elapsed());
     }
 }
