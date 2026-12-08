@@ -1,6 +1,7 @@
+use std::any::Any;
 use std::ops::Range;
 
-use crate::edit::{Change, ChangeSet};
+use crate::edit::{Change, ChangeSet, Meta};
 use crate::history::{History, HistoryLimit};
 use crate::piece_tree::Tree;
 use crate::{Error, Revision, TextSnapshot};
@@ -63,6 +64,7 @@ impl TextBuffer {
             buffer: self,
             edits: Vec::new(),
             join: false,
+            meta: (None, None),
         }
     }
 
@@ -89,14 +91,14 @@ impl TextBuffer {
 
     /// reverts the last step. none when there is nothing to undo.
     pub fn undo(&mut self) -> Option<ChangeSet> {
-        let changes = self.history.undo()?;
-        Some(self.apply(changes))
+        let (changes, meta) = self.history.undo()?;
+        Some(self.apply(changes, meta))
     }
 
     /// reapplies the last undone step. none when there is nothing to redo.
     pub fn redo(&mut self) -> Option<ChangeSet> {
-        let changes = self.history.redo()?;
-        Some(self.apply(changes))
+        let (changes, meta) = self.history.redo()?;
+        Some(self.apply(changes, meta))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -148,7 +150,7 @@ impl TextBuffer {
     }
 
     /// applies checked changes and bumps the revision.
-    fn apply(&mut self, changes: Vec<Change>) -> ChangeSet {
+    fn apply(&mut self, changes: Vec<Change>, meta: Option<Meta>) -> ChangeSet {
         let before = self.text.revision;
         for change in &changes {
             self.text.tree.delete(change.range.clone());
@@ -159,6 +161,7 @@ impl TextBuffer {
             before,
             after: self.text.revision,
             changes,
+            meta,
         }
     }
 }
@@ -170,6 +173,7 @@ pub struct Transaction<'a> {
     buffer: &'a mut TextBuffer,
     edits: Vec<(Range<usize>, String)>,
     join: bool,
+    meta: (Option<Meta>, Option<Meta>),
 }
 
 impl Transaction<'_> {
@@ -193,6 +197,14 @@ impl Transaction<'_> {
         self
     }
 
+    /// hangs values on the undo step: `before` comes back when it is
+    /// undone, `after` when it is redone, and with the commit's own change
+    /// set. a joined run keeps the first `before` and the newest `after`.
+    pub fn meta(mut self, before: impl Any + Send + Sync, after: impl Any + Send + Sync) -> Self {
+        self.meta = (Some(Meta::new(before)), Some(Meta::new(after)));
+        self
+    }
+
     /// checks every edit, then applies all of them as one step.
     /// an empty or no-op transaction changes nothing and keeps the revision.
     ///
@@ -204,6 +216,7 @@ impl Transaction<'_> {
             buffer,
             mut edits,
             join,
+            meta,
         } = self;
         let text = &buffer.text;
         for (range, _) in &edits {
@@ -228,6 +241,7 @@ impl Transaction<'_> {
                 before: at,
                 after: at,
                 changes: Vec::new(),
+                meta: None,
             });
         }
         // last-first, so each range still means the text before the commit
@@ -240,8 +254,8 @@ impl Transaction<'_> {
                 inserted,
             })
             .collect();
-        let set = buffer.apply(changes);
-        buffer.history.record(set.changes.clone(), join);
+        let set = buffer.apply(changes, meta.1.clone());
+        buffer.history.record(set.changes.clone(), join, meta);
         Ok(set)
     }
 }
@@ -557,6 +571,103 @@ mod tests {
         buffer.undo();
         assert!(!buffer.is_saved());
         assert_eq!(buffer.text().to_string(), "ab");
+    }
+
+    #[test]
+    fn meta_comes_back_on_undo_and_redo() {
+        let mut buffer = TextBuffer::from_text("abc");
+        let set = buffer
+            .transaction()
+            .insert(3, "d")
+            .meta("sel-before", "sel-after")
+            .commit()
+            .unwrap();
+        assert_eq!(set.meta().unwrap().get::<&str>(), Some(&"sel-after"));
+        assert!(set.meta().unwrap().get::<u32>().is_none());
+        let undone = buffer.undo().unwrap();
+        assert_eq!(undone.meta().unwrap().get::<&str>(), Some(&"sel-before"));
+        let redone = buffer.redo().unwrap();
+        assert_eq!(redone.meta().unwrap().get::<&str>(), Some(&"sel-after"));
+        // a step without meta gives none
+        buffer.insert(0, "x").unwrap();
+        assert!(buffer.undo().unwrap().meta().is_none());
+    }
+
+    #[test]
+    fn joined_run_keeps_first_before_and_last_after() {
+        let mut buffer = TextBuffer::new();
+        for (i, c) in ["a", "b", "c"].into_iter().enumerate() {
+            buffer
+                .transaction()
+                .insert(i, c)
+                .join(true)
+                .meta(i, i + 1)
+                .commit()
+                .unwrap();
+        }
+        assert_eq!(
+            buffer.undo().unwrap().meta().unwrap().get::<usize>(),
+            Some(&0)
+        );
+        assert_eq!(
+            buffer.redo().unwrap().meta().unwrap().get::<usize>(),
+            Some(&3)
+        );
+    }
+
+    /// random steps with a value pair each, checked against a String model
+    /// that keeps the pairs next to the texts.
+    #[test]
+    fn meta_follows_steps_against_string() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+            let mut model = String::new();
+            let mut buffer = TextBuffer::new();
+            // (text before, before value, after value)
+            let mut past: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+            let mut future: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+            for n in 0..600u64 {
+                let get = |set: &ChangeSet| set.meta().map(|m| *m.get::<u64>().unwrap());
+                match rng.below(6) {
+                    0 if !past.is_empty() => {
+                        let (text, before, after) = past.pop().unwrap();
+                        let set = buffer.undo().unwrap();
+                        assert_eq!(get(&set), before);
+                        future.push((std::mem::replace(&mut model, text), before, after));
+                    }
+                    1 if !future.is_empty() => {
+                        let (text, before, after) = future.pop().unwrap();
+                        let set = buffer.redo().unwrap();
+                        assert_eq!(get(&set), after);
+                        past.push((std::mem::replace(&mut model, text), before, after));
+                    }
+                    _ => {
+                        let start = boundary(&model, rng.below(model.len() + 1));
+                        let end = boundary(&model, start + rng.below(3).min(model.len() - start));
+                        let text = [
+                            "a", "가", "z
+",
+                        ][rng.below(3)];
+                        let with = rng.below(3) != 0;
+                        let mut tx = buffer.transaction().replace(start..end, text);
+                        if with {
+                            tx = tx.meta(n * 2, n * 2 + 1);
+                        }
+                        let set = tx.commit().unwrap();
+                        let pair = if with {
+                            (Some(n * 2), Some(n * 2 + 1))
+                        } else {
+                            (None, None)
+                        };
+                        assert_eq!(get(&set), pair.1);
+                        past.push((model.clone(), pair.0, pair.1));
+                        model.replace_range(start..end, text);
+                        future.clear();
+                    }
+                }
+                assert_eq!(buffer.text().to_string(), model);
+            }
+        }
     }
 
     struct Rng(u64);

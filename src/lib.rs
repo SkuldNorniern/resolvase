@@ -24,7 +24,7 @@ mod position;
 mod snapshot;
 
 pub use buffer::{SavePoint, TextBuffer, Transaction};
-pub use edit::{Anchor, Bias, Change, ChangeSet};
+pub use edit::{Anchor, Bias, Change, ChangeSet, Meta};
 pub use error::Error;
 pub use history::HistoryLimit;
 pub use piece_tree::Chunks;

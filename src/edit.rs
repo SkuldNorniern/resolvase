@@ -1,6 +1,9 @@
 //! what an edit did, and how positions move through it.
 
+use std::any::Any;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::Revision;
 
@@ -69,6 +72,38 @@ impl Anchor {
     }
 }
 
+/// a small value the caller hangs on an undo step, like the selections
+/// before and after it. resolvase never looks inside; ask for the type
+/// you stored with [`Meta::get`]. cloning is cheap.
+#[derive(Clone)]
+pub struct Meta(Arc<dyn Any + Send + Sync>);
+
+impl Meta {
+    pub fn new(value: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(value))
+    }
+
+    /// the value, if it is a `T`.
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl fmt::Debug for Meta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Meta(..)")
+    }
+}
+
+/// equal only when it is the same stored value.
+impl PartialEq for Meta {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Meta {}
+
 /// everything one commit, undo or redo did, from `before` to `after`.
 ///
 /// changes run in order and each range is in the text the change before it
@@ -79,9 +114,16 @@ pub struct ChangeSet {
     pub before: Revision,
     pub after: Revision,
     pub(crate) changes: Vec<Change>,
+    pub(crate) meta: Option<Meta>,
 }
 
 impl ChangeSet {
+    /// the value to restore: for a commit, the `after` it was given; for an
+    /// undo, the `before` of the step; for a redo, its `after`.
+    pub fn meta(&self) -> Option<&Meta> {
+        self.meta.as_ref()
+    }
+
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }
@@ -119,6 +161,7 @@ mod tests {
             before: Revision::default(),
             after: Revision::default().next(),
             changes,
+            meta: None,
         }
     }
 

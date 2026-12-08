@@ -1,7 +1,7 @@
 //! undo and redo per buffer. every step has an id, so "saved" means a
 //! step, not a stack length.
 
-use crate::edit::Change;
+use crate::edit::{Change, Meta};
 
 /// one undo step: changes in apply order.
 #[derive(Clone, Debug)]
@@ -10,6 +10,9 @@ pub(crate) struct Step {
     pub changes: Vec<Change>,
     /// a later commit may fold into this step.
     pub open: bool,
+    /// caller values for undoing and redoing this step.
+    pub before: Option<Meta>,
+    pub after: Option<Meta>,
 }
 
 impl Step {
@@ -76,7 +79,7 @@ impl History {
     }
 
     /// records a commit. `join` folds it into the last step if that one is open.
-    pub fn record(&mut self, changes: Vec<Change>, join: bool) {
+    pub fn record(&mut self, changes: Vec<Change>, join: bool, meta: (Option<Meta>, Option<Meta>)) {
         self.redo.clear();
         let id = self.take_id();
         let added: usize = changes
@@ -87,6 +90,10 @@ impl History {
         match self.undo.last_mut() {
             Some(last) if join && last.open => {
                 last.changes.extend(changes);
+                // the run keeps its first before and takes the newest after
+                if meta.1.is_some() {
+                    last.after = meta.1;
+                }
                 // new content, new id, so an old saved mark can't match it
                 last.id = id;
             }
@@ -94,6 +101,8 @@ impl History {
                 id,
                 changes,
                 open: join,
+                before: meta.0,
+                after: meta.1,
             }),
         }
         self.trim();
@@ -131,22 +140,24 @@ impl History {
     }
 
     /// changes that undo the last step, in apply order.
-    pub fn undo(&mut self) -> Option<Vec<Change>> {
+    pub fn undo(&mut self) -> Option<(Vec<Change>, Option<Meta>)> {
         let mut step = self.undo.pop()?;
         self.undo_bytes -= step.bytes();
         step.open = false;
         let back = step.changes.iter().rev().map(Change::inverted).collect();
+        let meta = step.before.clone();
         self.redo.push(step);
-        Some(back)
+        Some((back, meta))
     }
 
     /// changes that redo the last undone step, in apply order.
-    pub fn redo(&mut self) -> Option<Vec<Change>> {
+    pub fn redo(&mut self) -> Option<(Vec<Change>, Option<Meta>)> {
         let step = self.redo.pop()?;
         let forward = step.changes.clone();
         self.undo_bytes += step.bytes();
+        let meta = step.after.clone();
         self.undo.push(step);
-        Some(forward)
+        Some((forward, meta))
     }
 
     pub fn can_undo(&self) -> bool {
