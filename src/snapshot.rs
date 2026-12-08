@@ -171,6 +171,13 @@ impl TextSnapshot {
         })
     }
 
+    /// length in bytes of the longest line, without its `\n`. a `\r` before
+    /// it counts. kept as a total in every tree node, so reading it is
+    /// constant time and an edit pays only for the path it touches.
+    pub fn longest_line(&self) -> usize {
+        self.tree.summary().longest_line()
+    }
+
     /// line holding `offset`, from 0.
     ///
     /// # Errors
@@ -866,5 +873,86 @@ mod tests {
             "1000 viewports up and down: {:?} ({sum})",
             started.elapsed()
         );
+    }
+
+    fn longest_in(model: &str) -> usize {
+        model.split('\n').map(str::len).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn longest_line_follows_random_edits() {
+        let bits = [
+            "x",
+            "\n",
+            "\n\n",
+            "가",
+            "abcdefgh",
+            "😀",
+            "\r\n",
+            "yyyyyyyyyyyyyyyyyyyy",
+        ];
+        for seed in 1..=8u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut model = "seed text\n".repeat(300);
+            let mut buffer = TextBuffer::from_text(&model);
+            assert_eq!(buffer.snapshot().longest_line(), longest_in(&model));
+            for step in 0..600 {
+                let mut start = rng.below(model.len() + 1);
+                while !model.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end =
+                    (start + rng.below(if step % 50 == 49 { 900 } else { 30 })).min(model.len());
+                while !model.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let text: String = (0..rng.below(5))
+                    .map(|_| bits[rng.below(bits.len())])
+                    .collect();
+                model.replace_range(start..end, &text);
+                buffer.replace(start..end, &text).unwrap();
+                assert_eq!(
+                    buffer.snapshot().longest_line(),
+                    longest_in(&model),
+                    "seed {seed} step {step}"
+                );
+            }
+            let end = buffer.snapshot().len();
+            buffer.replace(0..end, "").unwrap();
+            assert_eq!(buffer.snapshot().longest_line(), 0);
+            while buffer.undo().is_some() {}
+            assert_eq!(
+                buffer.snapshot().longest_line(),
+                longest_in("seed text\n".repeat(300).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn longest_line_edges() {
+        assert_eq!(snap("").longest_line(), 0);
+        assert_eq!(snap("abc").longest_line(), 3);
+        assert_eq!(snap("a\nabcd").longest_line(), 4);
+        assert_eq!(snap("abcd\na\n").longest_line(), 4);
+        assert_eq!(snap("a\nabcd\nb").longest_line(), 4);
+        // a line cut over many pieces
+        let long = "z".repeat(5000);
+        assert_eq!(snap(&format!("a\n{long}\nb")).longest_line(), 5000);
+        assert_eq!(snap(&long).longest_line(), 5000);
+    }
+
+    #[test]
+    #[ignore = "timing, run with --release --ignored --nocapture"]
+    fn time_longest_line_on_a_huge_text() {
+        let text = huge();
+        let mut buffer = TextBuffer::from_text(&text);
+        let started = std::time::Instant::now();
+        let n = buffer.snapshot().longest_line();
+        println!("longest {n}: {:?}", started.elapsed());
+        let started = std::time::Instant::now();
+        for i in 0..1000 {
+            buffer.replace(i * 1000..i * 1000, "x").unwrap();
+        }
+        println!("1000 edits: {:?}", started.elapsed());
     }
 }

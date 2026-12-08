@@ -18,16 +18,67 @@ const PIECE_MAX: usize = 1024;
 /// two pieces side by side get copied into one while both fit in this.
 const PIECE_JOIN: usize = 128;
 
+/// totals of a run of text. the line fields let two runs join in constant
+/// time: only the lines cut by the seam need adding up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub bytes: usize,
     pub newlines: usize,
+    /// bytes before the first `\n`, all of them when there is none.
+    pub head: usize,
+    /// bytes after the last `\n`, all of them when there is none.
+    pub tail: usize,
+    /// longest line that has a `\n` on both sides inside this run.
+    pub inner: usize,
 }
 
 impl Summary {
+    fn of(text: &str) -> Summary {
+        let mut parts = text.split('\n');
+        let head = parts.next().map_or(0, str::len);
+        let mut sum = Summary {
+            bytes: text.len(),
+            head,
+            tail: head,
+            ..Summary::default()
+        };
+        for part in parts {
+            sum.newlines += 1;
+            if sum.newlines >= 2 {
+                sum.inner = sum.inner.max(sum.tail);
+            }
+            sum.tail = part.len();
+        }
+        sum
+    }
+
+    /// this run followed by `other`.
     fn add(&mut self, other: Summary) {
+        let seam = if self.newlines > 0 && other.newlines > 0 {
+            self.tail + other.head
+        } else {
+            0
+        };
+        let head = if self.newlines == 0 {
+            self.bytes + other.head
+        } else {
+            self.head
+        };
+        let tail = if other.newlines == 0 {
+            self.tail + other.bytes
+        } else {
+            other.tail
+        };
+        self.inner = self.inner.max(other.inner).max(seam);
+        self.head = head;
+        self.tail = tail;
         self.bytes += other.bytes;
         self.newlines += other.newlines;
+    }
+
+    /// longest line in bytes, without its `\n`.
+    pub fn longest_line(&self) -> usize {
+        self.head.max(self.tail).max(self.inner)
     }
 }
 
@@ -37,17 +88,17 @@ struct Piece {
     source: Arc<str>,
     start: usize,
     len: usize,
-    newlines: usize,
+    sum: Summary,
 }
 
 impl Piece {
     fn new(source: Arc<str>, start: usize, len: usize) -> Self {
-        let newlines = count_newlines(&source[start..start + len]);
+        let sum = Summary::of(&source[start..start + len]);
         Self {
             source,
             start,
             len,
-            newlines,
+            sum,
         }
     }
 
@@ -56,10 +107,7 @@ impl Piece {
     }
 
     fn summary(&self) -> Summary {
-        Summary {
-            bytes: self.len,
-            newlines: self.newlines,
-        }
+        self.sum
     }
 
     /// first `n` bytes.
@@ -383,7 +431,7 @@ impl Tree {
                             return Some((piece, start, lines));
                         }
                         start += piece.len;
-                        lines += piece.newlines;
+                        lines += piece.sum.newlines;
                     }
                     unreachable!("leaf has pieces");
                 }
@@ -443,7 +491,7 @@ impl Tree {
                 }
                 Kind::Leaf(pieces) => {
                     for piece in pieces {
-                        if k <= piece.newlines {
+                        if k <= piece.sum.newlines {
                             let at = piece
                                 .text()
                                 .bytes()
@@ -454,7 +502,7 @@ impl Tree {
                                 .expect("piece has the newline");
                             return start + at + 1;
                         }
-                        k -= piece.newlines;
+                        k -= piece.sum.newlines;
                         start += piece.len;
                     }
                     unreachable!("line is in range");
@@ -855,7 +903,7 @@ impl Tree {
                     assert!(pieces.len() <= MAX_PIECES, "leaf too wide");
                     for p in pieces {
                         assert!(p.len > 0, "empty piece");
-                        assert_eq!(p.newlines, count_newlines(p.text()));
+                        assert_eq!(p.sum, Summary::of(p.text()));
                         sum.add(p.summary());
                     }
                     0
