@@ -29,7 +29,7 @@ impl Change {
         }
     }
 
-    fn map(&self, offset: usize, bias: Bias) -> usize {
+    pub(crate) fn map(&self, offset: usize, bias: Bias) -> usize {
         let Range { start, end } = self.range;
         let new_end = start + self.inserted.len();
         if offset < start {

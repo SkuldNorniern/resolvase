@@ -15,6 +15,7 @@
 //! offsets are UTF-8 bytes. an edit that would split a char is refused, never
 //! clamped. no fonts, files or syntax in here; that belongs to the app.
 
+mod anchor_set;
 mod buffer;
 mod edit;
 mod error;
@@ -25,6 +26,7 @@ mod search;
 mod snapshot;
 mod word;
 
+pub use anchor_set::AnchorSet;
 pub use buffer::{SavePoint, TextBuffer, Transaction};
 pub use edit::{Anchor, Bias, Change, ChangeSet, Meta};
 pub use error::Error;
