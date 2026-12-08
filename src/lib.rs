@@ -35,7 +35,7 @@ pub use edit::{Anchor, Bias, Change, ChangeSet, Meta};
 pub use error::Error;
 pub use history::HistoryLimit;
 pub use indent::IndentStyle;
-pub use piece_tree::Chunks;
+pub use piece_tree::{Chunks, MemoryUsage};
 pub use position::{Encoding, Point};
 pub use search::CaseMode;
 pub use snapshot::{

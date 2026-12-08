@@ -4,6 +4,7 @@
 //! nodes sit behind `Arc` and edits copy only the path they touch, so a
 //! cloned tree is a cheap snapshot that later edits never change.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -836,6 +837,70 @@ impl<'a> Iterator for Chunks<'a> {
                     break;
                 }
                 self.stack.pop();
+            }
+        }
+    }
+}
+
+/// approximate heap bytes held by trees; see [`TextSnapshot::memory`].
+///
+/// [`TextSnapshot::memory`]: crate::TextSnapshot::memory
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    /// text sources, each whole even when pieces use part of it.
+    pub text: usize,
+    /// piece records in leaves.
+    pub pieces: usize,
+    /// tree nodes and their child lists.
+    pub nodes: usize,
+}
+
+impl MemoryUsage {
+    pub const fn total(&self) -> usize {
+        self.text + self.pieces + self.nodes
+    }
+}
+
+/// what a count has seen already, so shared parts are added once.
+#[derive(Default)]
+pub(crate) struct Seen {
+    nodes: HashSet<usize>,
+    sources: HashSet<usize>,
+}
+
+/// per-allocation bookkeeping of an `Arc`: two counters.
+const ARC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+
+impl Tree {
+    /// adds what this tree holds to `usage`, skipping nodes and sources
+    /// `seen` already has.
+    pub fn count_memory(&self, seen: &mut Seen, usage: &mut MemoryUsage) {
+        count_node(&self.root, seen, usage);
+    }
+}
+
+fn count_node(node: &Arc<Node>, seen: &mut Seen, usage: &mut MemoryUsage) {
+    if !seen.nodes.insert(Arc::as_ptr(node) as usize) {
+        return;
+    }
+    usage.nodes += ARC_HEADER + std::mem::size_of::<Node>();
+    match &node.kind {
+        Kind::Leaf(pieces) => {
+            usage.pieces += pieces.capacity() * std::mem::size_of::<Piece>();
+            let mut last = 0;
+            for piece in pieces {
+                let key = Arc::as_ptr(&piece.source) as *const u8 as usize;
+                // neighbours mostly share a source, skip the set for them
+                if key != last && seen.sources.insert(key) {
+                    usage.text += ARC_HEADER + piece.source.len();
+                }
+                last = key;
+            }
+        }
+        Kind::Inner(children) => {
+            usage.nodes += children.capacity() * std::mem::size_of::<Arc<Node>>();
+            for child in children {
+                count_node(child, seen, usage);
             }
         }
     }

@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::Error;
-use crate::piece_tree::{Chunks, ChunksRev, Tree};
+use crate::piece_tree::{Chunks, ChunksRev, MemoryUsage, Seen, Tree};
 
 /// counts every change to a buffer. goes up on edit, undo and redo, never down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,6 +137,14 @@ impl TextSnapshot {
             at: 0,
             done: false,
         }
+    }
+
+    /// approximate heap bytes this snapshot holds: text, piece records and
+    /// tree nodes. a source shared by many pieces counts once. what other
+    /// snapshots or the buffer share with it still counts here in full; for
+    /// the real total over several, use [`MemoryUsage::of`].
+    pub fn memory(&self) -> MemoryUsage {
+        MemoryUsage::of([self])
     }
 
     /// lines from `line` to the last, like [`TextSnapshot::lines`] but
@@ -396,6 +404,19 @@ fn push_str<'a>(line: &mut Cow<'a, str>, text: &'a str) {
         *line = Cow::Borrowed(text);
     } else {
         line.to_mut().push_str(text);
+    }
+}
+
+impl MemoryUsage {
+    /// bytes held by all of `snapshots` together. every node and every text
+    /// source is counted once, however many snapshots share it.
+    pub fn of<'a>(snapshots: impl IntoIterator<Item = &'a TextSnapshot>) -> MemoryUsage {
+        let mut seen = Seen::default();
+        let mut usage = MemoryUsage::default();
+        for snapshot in snapshots {
+            snapshot.tree.count_memory(&mut seen, &mut usage);
+        }
+        usage
     }
 }
 
@@ -954,5 +975,45 @@ mod tests {
             buffer.replace(i * 1000..i * 1000, "x").unwrap();
         }
         println!("1000 edits: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn memory_counts_shared_parts_once() {
+        let text = "some text\n".repeat(50_000);
+        let buffer = TextBuffer::from_text(&text);
+        let a = buffer.snapshot();
+        let b = buffer.snapshot();
+        let one = a.memory();
+        // one source, so text is the source and nothing more
+        assert_eq!(one.text, text.len() + 16);
+        assert!(one.pieces > 0 && one.nodes > 0);
+        assert_eq!(MemoryUsage::of([&a, &b]), one);
+        assert_eq!(one.total(), one.text + one.pieces + one.nodes);
+        assert_eq!(snap("").memory().text, 0);
+
+        // an edit copies one path and one small source, the rest is shared
+        let mut edited = TextBuffer::from_text(&text);
+        let before = edited.snapshot();
+        edited.replace(5..5, "typed").unwrap();
+        let after = edited.snapshot();
+        let both = MemoryUsage::of([&before, &after]);
+        let apart = before.memory().total() + after.memory().total();
+        assert!(both.total() < apart);
+        assert!(both.text < before.memory().text + 2 * (16 + 64));
+        assert!(both.total() > before.memory().total());
+    }
+
+    #[test]
+    #[ignore = "timing, run with --release --ignored --nocapture"]
+    fn time_memory_on_a_huge_text() {
+        let text = huge();
+        let s = snap(&text);
+        let started = std::time::Instant::now();
+        let m = s.memory();
+        println!(
+            "memory {m:?} for {} bytes: {:?}",
+            s.len(),
+            started.elapsed()
+        );
     }
 }
