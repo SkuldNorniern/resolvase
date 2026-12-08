@@ -29,4 +29,4 @@ pub use error::Error;
 pub use history::HistoryLimit;
 pub use piece_tree::Chunks;
 pub use position::{Encoding, Point};
-pub use snapshot::{Bytes, Chars, Lines, Revision, TextSnapshot};
+pub use snapshot::{Bytes, Chars, LineEnding, LineEndings, Lines, Revision, TextSnapshot};

@@ -173,6 +173,57 @@ impl TextSnapshot {
         Ok(start..end)
     }
 
+    /// bytes of `line` without its terminator: no `\n`, and no `\r` before
+    /// that `\n`. a `\r` that does not end a line, like one at the end of the
+    /// last line, stays.
+    ///
+    /// # Errors
+    ///
+    /// `line` is past the last line.
+    pub fn line_content_range(&self, line: usize) -> Result<Range<usize>, Error> {
+        let mut range = self.line_range(line)?;
+        if self.line_terminator(line)? == Some(LineEnding::Crlf) {
+            range.end -= 1;
+        }
+        Ok(range)
+    }
+
+    /// how `line` ends: `None` for the last line, which has no terminator.
+    ///
+    /// # Errors
+    ///
+    /// `line` is past the last line.
+    pub fn line_terminator(&self, line: usize) -> Result<Option<LineEnding>, Error> {
+        let range = self.line_range(line)?;
+        if range.end == self.len() {
+            return Ok(None);
+        }
+        let cr =
+            range.end > range.start && self.tree.chunk_at(range.end - 1).first() == Some(&b'\r');
+        Ok(Some(if cr { LineEnding::Crlf } else { LineEnding::Lf }))
+    }
+
+    /// counts the line endings in the text, one pass.
+    pub fn line_endings(&self) -> LineEndings {
+        let mut counts = LineEndings::default();
+        let mut after_cr = false;
+        for chunk in self.tree.chunks(0..self.len()) {
+            for &b in chunk.as_bytes() {
+                match b {
+                    b'\n' if after_cr => {
+                        counts.cr -= 1;
+                        counts.crlf += 1;
+                    }
+                    b'\n' => counts.lf += 1,
+                    b'\r' => counts.cr += 1,
+                    _ => {}
+                }
+                after_cr = b == b'\r';
+            }
+        }
+        counts
+    }
+
     pub(crate) fn check_offset(&self, offset: usize) -> Result<(), Error> {
         if offset > self.len() {
             return Err(Error::OutOfBounds {
@@ -205,6 +256,51 @@ impl TextSnapshot {
             });
         }
         Ok(())
+    }
+}
+
+/// a line terminator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "\n",
+            LineEnding::Crlf => "\r\n",
+        }
+    }
+}
+
+/// how many of each line ending a text has; see
+/// [`TextSnapshot::line_endings`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineEndings {
+    /// `\n` with no `\r` before it.
+    pub lf: usize,
+    /// `\r\n` pairs.
+    pub crlf: usize,
+    /// `\r` not followed by `\n`. not a line break here.
+    pub cr: usize,
+}
+
+impl LineEndings {
+    /// the ending most lines use. a tie goes to `Lf`. none when the text has
+    /// no line break.
+    pub fn dominant(&self) -> Option<LineEnding> {
+        match (self.lf, self.crlf) {
+            (0, 0) => None,
+            (lf, crlf) if crlf > lf => Some(LineEnding::Crlf),
+            _ => Some(LineEnding::Lf),
+        }
+    }
+
+    /// both `\n` and `\r\n` show up.
+    pub fn is_mixed(&self) -> bool {
+        self.lf > 0 && self.crlf > 0
     }
 }
 
@@ -332,7 +428,10 @@ mod tests {
 
     /// a buffer chopped up by random edits, and the plain string it matches.
     fn scrambled(seed: u64) -> (TextBuffer, String) {
-        const BITS: [&str; 6] = ["x", "\n", "가", "😀", "é\r\n", "word "];
+        scrambled_from(seed, &["x", "\n", "가", "😀", "é\r\n", "word "])
+    }
+
+    fn scrambled_from(seed: u64, bits: &[&str]) -> (TextBuffer, String) {
         let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let mut model = "seed text\n".repeat(200);
         let mut buffer = TextBuffer::from_text(&model);
@@ -345,7 +444,9 @@ mod tests {
             while !model.is_char_boundary(end) {
                 end -= 1;
             }
-            let text: String = (0..rng.below(4)).map(|_| BITS[rng.below(6)]).collect();
+            let text: String = (0..rng.below(4))
+                .map(|_| bits[rng.below(bits.len())])
+                .collect();
             model.replace_range(start..end, &text);
             buffer.replace(start..end, &text).unwrap();
         }
@@ -396,6 +497,58 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn line_endings_match_string() {
+        let bits = ["\r", "\n", "\r\n", "ab", "가", "\r\r"];
+        for seed in 1..=8u64 {
+            let (buffer, model) = scrambled_from(seed, &bits);
+            let snap = buffer.snapshot();
+            let counts = snap.line_endings();
+            let crlf = model.matches("\r\n").count();
+            assert_eq!(counts.crlf, crlf, "seed {seed}");
+            assert_eq!(counts.lf, model.matches('\n').count() - crlf);
+            assert_eq!(counts.cr, model.matches('\r').count() - crlf);
+            assert_eq!(counts.is_mixed(), counts.lf > 0 && counts.crlf > 0);
+            let lines: Vec<&str> = model.split('\n').collect();
+            assert_eq!(lines.len(), snap.line_count());
+            for (i, raw) in lines.iter().enumerate() {
+                let last = i + 1 == lines.len();
+                let want = if last {
+                    raw
+                } else {
+                    raw.strip_suffix('\r').unwrap_or(raw)
+                };
+                let got = snap.slice(snap.line_content_range(i).unwrap()).unwrap();
+                assert_eq!(got, *want, "seed {seed} line {i}");
+                let term = match (last, raw.ends_with('\r')) {
+                    (true, _) => None,
+                    (false, true) => Some(LineEnding::Crlf),
+                    (false, false) => Some(LineEnding::Lf),
+                };
+                assert_eq!(snap.line_terminator(i).unwrap(), term);
+            }
+            assert!(snap.line_content_range(lines.len()).is_err());
+        }
+    }
+
+    #[test]
+    fn dominant_ending() {
+        let counts = |t: &str| snap(t).line_endings();
+        assert_eq!(counts("abc").dominant(), None);
+        assert_eq!(counts("a\nb\n").dominant(), Some(LineEnding::Lf));
+        assert_eq!(counts("a\r\nb\r\nc\n").dominant(), Some(LineEnding::Crlf));
+        assert_eq!(counts("a\r\nb\n").dominant(), Some(LineEnding::Lf));
+        assert!(counts("a\r\nb\n").is_mixed());
+        assert_eq!(counts("a\rb").cr, 1);
+        assert_eq!(counts("a\rb").dominant(), None);
+        assert_eq!(LineEnding::Crlf.as_str(), "\r\n");
+        // a pair split across pieces still counts as one
+        let mut buffer = TextBuffer::from_text("a\r");
+        buffer.insert(2, "\n").unwrap();
+        let c = buffer.snapshot().line_endings();
+        assert_eq!((c.lf, c.crlf, c.cr), (0, 1, 0));
     }
 
     #[test]
