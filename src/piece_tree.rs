@@ -508,6 +508,50 @@ impl Tree {
     }
 }
 
+impl Tree {
+    /// text chunks of `0..end` from the back, each in text order. the caller
+    /// checked `end`.
+    pub fn chunks_rev(&self, end: usize) -> ChunksRev<'_> {
+        let mut chunks = ChunksRev {
+            stack: Vec::new(),
+            leaf: &[],
+            left: 0,
+            cut: 0,
+        };
+        if end == 0 {
+            return chunks;
+        }
+        let mut node = &*self.root;
+        let mut start = 0;
+        loop {
+            match &node.kind {
+                Kind::Inner(children) => {
+                    let last = children.len() - 1;
+                    for (i, child) in children.iter().enumerate() {
+                        if end <= start + child.summary.bytes || i == last {
+                            chunks.stack.push((children.as_slice(), i));
+                            node = child;
+                            break;
+                        }
+                        start += child.summary.bytes;
+                    }
+                }
+                Kind::Leaf(pieces) => {
+                    let mut index = 0;
+                    while index + 1 < pieces.len() && end > start + pieces[index].len {
+                        start += pieces[index].len;
+                        index += 1;
+                    }
+                    chunks.leaf = pieces;
+                    chunks.left = index + 1;
+                    chunks.cut = end - start;
+                    return chunks;
+                }
+            }
+        }
+    }
+}
+
 fn child_at(children: &[Arc<Node>], offset: usize) -> (usize, usize) {
     let mut start = 0;
     for (i, child) in children.iter().enumerate() {
@@ -744,6 +788,56 @@ impl<'a> Iterator for Chunks<'a> {
                     break;
                 }
                 self.stack.pop();
+            }
+        }
+    }
+}
+
+/// text pieces from some byte back to the start; see [`Tree::chunks_rev`].
+pub(crate) struct ChunksRev<'a> {
+    stack: Vec<(&'a [Arc<Node>], usize)>,
+    leaf: &'a [Piece],
+    /// pieces of `leaf` not yet given out.
+    left: usize,
+    /// bytes to keep of the next piece.
+    cut: usize,
+}
+
+impl<'a> Iterator for ChunksRev<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            if self.left > 0 {
+                self.left -= 1;
+                let text = self.leaf[self.left].text();
+                let cut = self.cut.min(text.len());
+                self.cut = usize::MAX;
+                return Some(&text[..cut]);
+            }
+            // leaf done, climb to the one before it
+            loop {
+                let (children, i) = self.stack.last_mut()?;
+                if *i == 0 {
+                    self.stack.pop();
+                    continue;
+                }
+                *i -= 1;
+                let mut node: &'a Node = &children[*i];
+                loop {
+                    match &node.kind {
+                        Kind::Inner(c) => {
+                            self.stack.push((c.as_slice(), c.len() - 1));
+                            node = &c[c.len() - 1];
+                        }
+                        Kind::Leaf(p) => {
+                            self.leaf = p;
+                            self.left = p.len();
+                            break;
+                        }
+                    }
+                }
+                break;
             }
         }
     }

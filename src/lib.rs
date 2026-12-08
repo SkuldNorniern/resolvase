@@ -38,4 +38,6 @@ pub use indent::IndentStyle;
 pub use piece_tree::Chunks;
 pub use position::{Encoding, Point};
 pub use search::CaseMode;
-pub use snapshot::{Bytes, Chars, LineEnding, LineEndings, Lines, Revision, TextSnapshot};
+pub use snapshot::{
+    Bytes, Chars, LineEnding, LineEndings, Lines, LinesRev, Revision, TextSnapshot,
+};

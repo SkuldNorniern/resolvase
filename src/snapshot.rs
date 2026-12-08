@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::Error;
-use crate::piece_tree::{Chunks, Tree};
+use crate::piece_tree::{Chunks, ChunksRev, Tree};
 
 /// counts every change to a buffer. goes up on edit, undo and redo, never down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -137,6 +137,38 @@ impl TextSnapshot {
             at: 0,
             done: false,
         }
+    }
+
+    /// lines from `line` to the last, like [`TextSnapshot::lines`] but
+    /// starting anywhere. no walk from the top: it costs one tree lookup.
+    ///
+    /// # Errors
+    ///
+    /// `line` is past the last line.
+    pub fn lines_at(&self, line: usize) -> Result<Lines<'_>, Error> {
+        let start = self.line_start(line)?;
+        Ok(Lines {
+            chunks: self.tree.chunks(start..self.len()),
+            rest: "",
+            at: start,
+            done: false,
+        })
+    }
+
+    /// lines from `line` up to the first, going backwards, with the byte each
+    /// starts at and its text without the `\n`. one tree lookup to start.
+    ///
+    /// # Errors
+    ///
+    /// `line` is past the last line.
+    pub fn lines_rev_from(&self, line: usize) -> Result<LinesRev<'_>, Error> {
+        let end = self.line_range(line)?.end;
+        Ok(LinesRev {
+            chunks: self.tree.chunks_rev(end),
+            rest: "",
+            end,
+            done: false,
+        })
     }
 
     /// line holding `offset`, from 0.
@@ -321,15 +353,15 @@ impl<'a> Iterator for Lines<'a> {
             return None;
         }
         let start = self.at;
-        // stays none while the line sits inside one piece
-        let mut owned: Option<String> = None;
+        // borrowed while the line sits inside one piece
+        let mut line: Cow<'a, str> = Cow::Borrowed("");
         loop {
             if self.rest.is_empty() {
                 match self.chunks.next() {
                     Some(chunk) => self.rest = chunk,
                     None => {
                         self.done = true;
-                        return Some((start, owned.map_or(Cow::Borrowed(""), Cow::Owned)));
+                        return Some((start, line));
                     }
                 }
             }
@@ -338,21 +370,88 @@ impl<'a> Iterator for Lines<'a> {
                 Some(i) => {
                     self.rest = &rest[i + 1..];
                     self.at += i + 1;
-                    let line = match owned {
-                        Some(mut line) => {
-                            line.push_str(&rest[..i]);
-                            Cow::Owned(line)
-                        }
-                        None => Cow::Borrowed(&rest[..i]),
-                    };
+                    push_str(&mut line, &rest[..i]);
                     return Some((start, line));
                 }
                 None => {
-                    owned.get_or_insert_with(String::new).push_str(rest);
+                    push_str(&mut line, rest);
                     self.at += rest.len();
                     self.rest = "";
                 }
             }
+        }
+    }
+}
+
+/// appends without copying while `line` is still empty.
+fn push_str<'a>(line: &mut Cow<'a, str>, text: &'a str) {
+    if line.is_empty() {
+        *line = Cow::Borrowed(text);
+    } else {
+        line.to_mut().push_str(text);
+    }
+}
+
+/// the lines of a snapshot going up; see [`TextSnapshot::lines_rev_from`].
+pub struct LinesRev<'a> {
+    chunks: ChunksRev<'a>,
+    rest: &'a str,
+    /// byte just past `rest`.
+    end: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for LinesRev<'a> {
+    type Item = (usize, Cow<'a, str>);
+
+    fn next(&mut self) -> Option<(usize, Cow<'a, str>)> {
+        if self.done {
+            return None;
+        }
+        // pieces of the line found so far, last piece first
+        let mut tail: Vec<&'a str> = Vec::new();
+        loop {
+            if self.rest.is_empty() {
+                match self.chunks.next() {
+                    Some(chunk) => self.rest = chunk,
+                    None => {
+                        self.done = true;
+                        return Some((self.end, join_rev("", tail)));
+                    }
+                }
+            }
+            let rest = self.rest;
+            match rest.rfind('\n') {
+                Some(i) => {
+                    let head = &rest[i + 1..];
+                    let start = self.end - head.len();
+                    self.rest = &rest[..i];
+                    self.end = start - 1;
+                    return Some((start, join_rev(head, tail)));
+                }
+                None => {
+                    self.end -= rest.len();
+                    tail.push(rest);
+                    self.rest = "";
+                }
+            }
+        }
+    }
+}
+
+/// `head` followed by `tail` back to front. borrowed when it is one piece.
+fn join_rev<'a>(head: &'a str, mut tail: Vec<&'a str>) -> Cow<'a, str> {
+    match (head.is_empty(), tail.len()) {
+        (true, 0) => Cow::Borrowed(""),
+        (true, 1) => Cow::Borrowed(tail[0]),
+        (false, 0) => Cow::Borrowed(head),
+        _ => {
+            tail.reverse();
+            let mut line =
+                String::with_capacity(head.len() + tail.iter().map(|t| t.len()).sum::<usize>());
+            line.push_str(head);
+            line.extend(tail);
+            Cow::Owned(line)
         }
     }
 }
@@ -676,5 +775,96 @@ mod tests {
             bytes += line.len();
         }
         println!("walk {count} lines, {bytes} bytes: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn lines_from_any_line_match_string() {
+        let big: String = (0..4000)
+            .map(|i| format!("line {i} {}\n", "x".repeat(i % 211)))
+            .collect();
+        let mut cases: Vec<(TextSnapshot, String)> = vec![(snap(&big), big.clone())];
+        for seed in 1..=6u64 {
+            let (buffer, model) = scrambled_from(seed, &["x", "\n", "\n\n", "가", "ab\n", "😀"]);
+            cases.push((buffer.snapshot(), model));
+        }
+        for (case, (s, model)) in cases.iter().enumerate() {
+            let want: Vec<(usize, &str)> = model
+                .split('\n')
+                .scan(0, |at, line| {
+                    let start = *at;
+                    *at += line.len() + 1;
+                    Some((start, line))
+                })
+                .collect();
+            assert_eq!(want.len(), s.line_count());
+            let mut rng = Rng(case as u64 * 31 + 5);
+            for _ in 0..40 {
+                let line = rng.below(want.len());
+                let down: Vec<(usize, Cow<str>)> = s.lines_at(line).unwrap().collect();
+                assert_eq!(down.len(), want.len() - line, "case {case} line {line}");
+                for ((gs, gl), (ws, wl)) in down.iter().zip(&want[line..]) {
+                    assert_eq!((*gs, gl.as_ref()), (*ws, *wl), "case {case}");
+                }
+                let up: Vec<(usize, Cow<str>)> = s.lines_rev_from(line).unwrap().collect();
+                assert_eq!(up.len(), line + 1, "case {case} line {line}");
+                for ((gs, gl), (ws, wl)) in up.iter().zip(want[..=line].iter().rev()) {
+                    assert_eq!((*gs, gl.as_ref()), (*ws, *wl), "case {case}");
+                }
+            }
+            let last = want.len();
+            assert_eq!(
+                s.lines_at(last).err(),
+                Some(Error::LineOutOfBounds {
+                    line: last,
+                    lines: last
+                })
+            );
+            assert!(s.lines_rev_from(last).is_err());
+            assert!(s.lines_rev_from(last - 1).unwrap().count() == last);
+        }
+    }
+
+    #[test]
+    fn lines_at_borrow_inside_a_piece() {
+        let s = snap("one\ntwo\nthree");
+        assert!(
+            s.lines_at(1)
+                .unwrap()
+                .all(|(_, l)| matches!(l, Cow::Borrowed(_)))
+        );
+        assert!(
+            s.lines_rev_from(2)
+                .unwrap()
+                .all(|(_, l)| matches!(l, Cow::Borrowed(_)))
+        );
+    }
+
+    #[test]
+    #[ignore = "timing, run with --release --ignored --nocapture"]
+    fn time_lines_from_the_middle_of_a_huge_text() {
+        let text = huge();
+        let s = snap(&text);
+        let mid = s.line_count() / 2;
+        let started = std::time::Instant::now();
+        let mut sum = 0;
+        for i in 0..1000 {
+            let line = (mid + i * 997) % s.line_count();
+            sum += s
+                .lines_at(line)
+                .unwrap()
+                .take(50)
+                .map(|(_, l)| l.len())
+                .sum::<usize>();
+            sum += s
+                .lines_rev_from(line)
+                .unwrap()
+                .take(50)
+                .map(|(_, l)| l.len())
+                .sum::<usize>();
+        }
+        println!(
+            "1000 viewports up and down: {:?} ({sum})",
+            started.elapsed()
+        );
     }
 }
