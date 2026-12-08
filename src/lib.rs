@@ -23,6 +23,7 @@ mod piece_tree;
 mod position;
 mod search;
 mod snapshot;
+mod word;
 
 pub use buffer::{SavePoint, TextBuffer, Transaction};
 pub use edit::{Anchor, Bias, Change, ChangeSet, Meta};
