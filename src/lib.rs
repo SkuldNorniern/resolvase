@@ -21,6 +21,7 @@ mod error;
 mod history;
 mod piece_tree;
 mod position;
+mod search;
 mod snapshot;
 
 pub use buffer::{SavePoint, TextBuffer, Transaction};
@@ -29,4 +30,5 @@ pub use error::Error;
 pub use history::HistoryLimit;
 pub use piece_tree::Chunks;
 pub use position::{Encoding, Point};
+pub use search::CaseMode;
 pub use snapshot::{Bytes, Chars, LineEnding, LineEndings, Lines, Revision, TextSnapshot};
