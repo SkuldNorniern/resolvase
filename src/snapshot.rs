@@ -62,6 +62,58 @@ impl TextSnapshot {
         Ok(self.tree.chunks(range))
     }
 
+    /// text chunks from `offset` to the end, without copying. a parser can
+    /// pull from this and stop whenever it likes.
+    ///
+    /// # Errors
+    ///
+    /// `offset` is past the end or splits a char.
+    pub fn chunks_at(&self, offset: usize) -> Result<Chunks<'_>, Error> {
+        self.chunks(offset..self.len())
+    }
+
+    /// the bytes of the one piece that holds `offset`, from `offset` on.
+    /// empty at the end. for parsers that ask for text by byte position;
+    /// unlike the other readers `offset` may sit inside a char. call again
+    /// at `offset + chunk.len()` for the next one.
+    ///
+    /// # Errors
+    ///
+    /// `offset` is past the end.
+    pub fn chunk_at(&self, offset: usize) -> Result<&[u8], Error> {
+        if offset > self.len() {
+            return Err(Error::OutOfBounds {
+                offset,
+                len: self.len(),
+            });
+        }
+        Ok(self.tree.chunk_at(offset))
+    }
+
+    /// bytes from `offset` to the end.
+    ///
+    /// # Errors
+    ///
+    /// `offset` is past the end or splits a char.
+    pub fn bytes_at(&self, offset: usize) -> Result<Bytes<'_>, Error> {
+        Ok(Bytes {
+            chunks: self.chunks_at(offset)?,
+            current: [].iter(),
+        })
+    }
+
+    /// chars from `offset` to the end.
+    ///
+    /// # Errors
+    ///
+    /// `offset` is past the end or splits a char.
+    pub fn chars_at(&self, offset: usize) -> Result<Chars<'_>, Error> {
+        Ok(Chars {
+            chunks: self.chunks_at(offset)?,
+            current: "".chars(),
+        })
+    }
+
     /// copies `range` out.
     ///
     /// # Errors
@@ -200,6 +252,44 @@ impl Iterator for Lines<'_> {
     }
 }
 
+/// bytes of a snapshot from an offset; see [`TextSnapshot::bytes_at`].
+pub struct Bytes<'a> {
+    chunks: Chunks<'a>,
+    current: std::slice::Iter<'a, u8>,
+}
+
+impl Iterator for Bytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if let Some(&b) = self.current.next() {
+                return Some(b);
+            }
+            self.current = self.chunks.next()?.as_bytes().iter();
+        }
+    }
+}
+
+/// chars of a snapshot from an offset; see [`TextSnapshot::chars_at`].
+pub struct Chars<'a> {
+    chunks: Chunks<'a>,
+    current: std::str::Chars<'a>,
+}
+
+impl Iterator for Chars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(c) = self.current.next() {
+                return Some(c);
+            }
+            self.current = self.chunks.next()?.chars();
+        }
+    }
+}
+
 /// the whole text in one string, sized once.
 impl From<&TextSnapshot> for String {
     fn from(text: &TextSnapshot) -> String {
@@ -220,12 +310,102 @@ impl fmt::Display for TextSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TextBuffer;
 
     fn snap(text: &str) -> TextSnapshot {
         TextSnapshot {
             tree: Tree::from_text(text),
             revision: Revision::default(),
         }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+    }
+
+    /// a buffer chopped up by random edits, and the plain string it matches.
+    fn scrambled(seed: u64) -> (TextBuffer, String) {
+        const BITS: [&str; 6] = ["x", "\n", "가", "😀", "é\r\n", "word "];
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let mut model = "seed text\n".repeat(200);
+        let mut buffer = TextBuffer::from_text(&model);
+        for _ in 0..400 {
+            let mut start = rng.below(model.len() + 1);
+            while !model.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (start + rng.below(40)).min(model.len());
+            while !model.is_char_boundary(end) {
+                end -= 1;
+            }
+            let text: String = (0..rng.below(4)).map(|_| BITS[rng.below(6)]).collect();
+            model.replace_range(start..end, &text);
+            buffer.replace(start..end, &text).unwrap();
+        }
+        (buffer, model)
+    }
+
+    #[test]
+    fn readers_from_an_offset_match_string() {
+        for seed in 1..=6u64 {
+            let (buffer, model) = scrambled(seed);
+            let snap = buffer.snapshot();
+            let mut rng = Rng(seed * 77 + 1);
+            for _ in 0..60 {
+                let at = rng.below(model.len() + 1);
+                if model.is_char_boundary(at) {
+                    let chunks: String = snap.chunks_at(at).unwrap().collect();
+                    assert_eq!(chunks, model[at..]);
+                    assert!(snap.chunks_at(at).unwrap().all(|c| !c.is_empty()));
+                    assert!(snap.bytes_at(at).unwrap().eq(model[at..].bytes()));
+                    assert!(snap.chars_at(at).unwrap().eq(model[at..].chars()));
+                } else {
+                    assert!(matches!(
+                        snap.chunks_at(at),
+                        Err(Error::NotCharBoundary { .. })
+                    ));
+                    assert!(snap.bytes_at(at).is_err());
+                    assert!(snap.chars_at(at).is_err());
+                }
+                // raw chunks walk the whole tail from any byte, mid char too
+                let mut got = Vec::new();
+                let mut pos = at;
+                loop {
+                    let chunk = snap.chunk_at(pos).unwrap();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(chunk);
+                    pos += chunk.len();
+                }
+                assert_eq!(got, model.as_bytes()[at..]);
+            }
+            assert!(snap.chunk_at(model.len()).unwrap().is_empty());
+            assert_eq!(
+                snap.chunk_at(model.len() + 1),
+                Err(Error::OutOfBounds {
+                    offset: model.len() + 1,
+                    len: model.len()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn readers_on_empty_text() {
+        let s = snap("");
+        assert_eq!(s.chunks_at(0).unwrap().count(), 0);
+        assert_eq!(s.bytes_at(0).unwrap().count(), 0);
+        assert_eq!(s.chars_at(0).unwrap().count(), 0);
+        assert!(s.chunk_at(0).unwrap().is_empty());
+        assert!(s.chunks_at(1).is_err());
     }
 
     #[test]

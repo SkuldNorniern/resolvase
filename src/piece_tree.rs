@@ -283,6 +283,17 @@ impl Tree {
         }
     }
 
+    /// bytes of the piece holding `offset`, from `offset` on. empty at the
+    /// end. the offset may sit inside a char.
+    pub fn chunk_at(&self, offset: usize) -> &[u8] {
+        match self.find(offset) {
+            Some((piece, start, _)) if offset < start + piece.len => {
+                &piece.text().as_bytes()[offset - start..]
+            }
+            _ => &[],
+        }
+    }
+
     pub fn is_char_boundary(&self, offset: usize) -> bool {
         if offset == 0 || offset == self.summary().bytes {
             return true;
