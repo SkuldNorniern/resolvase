@@ -23,11 +23,15 @@ impl TextBuffer {
     }
 
     pub fn from_text(text: &str) -> Self {
+        Self::from_snapshot(TextSnapshot {
+            tree: Tree::from_text(text),
+            revision: Revision::default(),
+        })
+    }
+
+    pub(crate) fn from_snapshot(text: TextSnapshot) -> Self {
         Self {
-            text: TextSnapshot {
-                tree: Tree::from_text(text),
-                revision: Revision::default(),
-            },
+            text,
             history: History::default(),
         }
     }

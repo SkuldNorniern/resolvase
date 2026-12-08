@@ -87,8 +87,14 @@ fn count_newlines(text: &str) -> usize {
 
 /// cuts text into pieces of at most `PIECE_MAX` bytes, all sharing one source.
 fn pieces_from(text: &str) -> Vec<Piece> {
-    let source: Arc<str> = Arc::from(text);
     let mut pieces = Vec::with_capacity(text.len() / PIECE_MAX + 1);
+    cut_pieces(Arc::from(text), &mut pieces);
+    pieces
+}
+
+/// same, for a source that is already shared.
+fn cut_pieces(source: Arc<str>, pieces: &mut Vec<Piece>) {
+    let text: &str = &source;
     let mut start = 0;
     while start < text.len() {
         let mut end = (start + PIECE_MAX).min(text.len());
@@ -98,7 +104,6 @@ fn pieces_from(text: &str) -> Vec<Piece> {
         pieces.push(Piece::new(source.clone(), start, end - start));
         start = end;
     }
-    pieces
 }
 
 /// splits items into the fewest groups of at most `max`, sizes kept even.
@@ -178,7 +183,19 @@ impl Default for Tree {
 
 impl Tree {
     pub fn from_text(text: &str) -> Self {
-        let pieces = pieces_from(text);
+        Self::from_pieces(pieces_from(text))
+    }
+
+    /// one tree over several sources, each kept as it is.
+    pub fn from_sources(sources: impl IntoIterator<Item = Arc<str>>) -> Self {
+        let mut pieces = Vec::new();
+        for source in sources {
+            cut_pieces(source, &mut pieces);
+        }
+        Self::from_pieces(pieces)
+    }
+
+    fn from_pieces(pieces: Vec<Piece>) -> Self {
         if pieces.is_empty() {
             return Self::default();
         }

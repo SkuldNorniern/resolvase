@@ -17,6 +17,7 @@
 
 mod anchor_set;
 mod buffer;
+mod builder;
 mod edit;
 mod error;
 mod history;
@@ -28,6 +29,7 @@ mod word;
 
 pub use anchor_set::AnchorSet;
 pub use buffer::{SavePoint, TextBuffer, Transaction};
+pub use builder::TextBuilder;
 pub use edit::{Anchor, Bias, Change, ChangeSet, Meta};
 pub use error::Error;
 pub use history::HistoryLimit;
