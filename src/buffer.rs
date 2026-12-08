@@ -129,6 +129,20 @@ impl TextBuffer {
         self.history.can_undo()
     }
 
+    /// takes the text of `other`, like a fresh read from disk: history
+    /// starts over and reads as saved. the revision keeps counting up, so
+    /// work tagged with an older revision never matches the new text.
+    pub fn reset(&mut self, other: TextBuffer) {
+        let limit = self.history_limit();
+        self.text = TextSnapshot {
+            tree: other.text.tree,
+            revision: self.text.revision.next(),
+        };
+        self.history = History::default();
+        self.history.set_limit(limit);
+        self.since_compact = 0;
+    }
+
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
     }
@@ -292,6 +306,36 @@ impl Transaction<'_> {
 mod tests {
     use super::*;
     use crate::{Anchor, Bias, HistoryLimit};
+
+    #[test]
+    fn reset_takes_new_text_but_never_reuses_a_revision() {
+        let mut buffer = TextBuffer::from_text("old");
+        buffer.set_history_limit(HistoryLimit {
+            steps: 7,
+            bytes: 99,
+        });
+        buffer.replace(0..0, "x").unwrap();
+        let before = buffer.snapshot();
+        // a fresh buffer starts at revision 0, below the edited one
+        let fresh = TextBuffer::from_text("new text\n");
+        assert!(fresh.revision() < buffer.revision());
+        buffer.reset(fresh);
+        assert_eq!(buffer.text().to_string(), "new text\n");
+        assert!(buffer.revision() > before.revision());
+        assert!(buffer.is_saved() && !buffer.can_undo());
+        assert_eq!(
+            buffer.history_limit(),
+            HistoryLimit {
+                steps: 7,
+                bytes: 99
+            }
+        );
+        assert_eq!(before.to_string(), "xold", "old snapshots keep their text");
+        buffer.replace(0..3, "NEW").unwrap();
+        buffer.undo().unwrap();
+        assert_eq!(buffer.text().to_string(), "new text\n");
+        assert!(buffer.undo().is_none(), "nothing from before the reset");
+    }
 
     #[test]
     fn replace_then_undo_redo() {
