@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::edit::{Change, ChangeSet};
-use crate::history::History;
+use crate::history::{History, HistoryLimit};
 use crate::piece_tree::Tree;
 use crate::{Error, Revision, TextSnapshot};
 
@@ -105,6 +105,17 @@ impl TextBuffer {
 
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    pub fn history_limit(&self) -> HistoryLimit {
+        self.history.limit()
+    }
+
+    /// caps how much undo is kept, dropping the oldest steps now if needed.
+    /// redo steps are not counted. a save older than the oldest kept step
+    /// can no longer be reached, so the buffer stays unsaved after it.
+    pub fn set_history_limit(&mut self, limit: HistoryLimit) {
+        self.history.set_limit(limit);
     }
 
     /// stops the next joining commit from folding into the last step.
@@ -238,7 +249,7 @@ impl Transaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Anchor, Bias};
+    use crate::{Anchor, Bias, HistoryLimit};
 
     #[test]
     fn replace_then_undo_redo() {
@@ -433,6 +444,119 @@ mod tests {
         assert_eq!(old.to_string(), "one\ntwo\n");
         assert_eq!(old.revision().get(), 0);
         assert_eq!(buffer.revision().get(), 1);
+    }
+
+    /// undo capped to a few steps, with a model that tracks absolute step
+    /// numbers to check the saved mark through drops, undo, redo and branching.
+    #[test]
+    fn limit_drops_oldest_and_keeps_saved_right() {
+        for seed in 1..=8u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let cap = 1 + rng.below(6);
+            let mut model = String::new();
+            let mut buffer = TextBuffer::new();
+            buffer.set_history_limit(HistoryLimit {
+                steps: cap,
+                bytes: usize::MAX,
+            });
+            // states[i] is the text after absolute step `first + i`; states[0] is the base
+            let mut states = vec![String::new()];
+            let mut first = 0usize;
+            let mut at = 0usize;
+            let mut saved = Some(0usize);
+            assert!(buffer.is_saved());
+            for _ in 0..800 {
+                match rng.below(8) {
+                    0 if at > 0 => {
+                        buffer.undo().unwrap();
+                        at -= 1;
+                    }
+                    1 if at + 1 < states.len() => {
+                        buffer.redo().unwrap();
+                        at += 1;
+                    }
+                    2 => {
+                        buffer.mark_saved();
+                        saved = Some(first + at);
+                    }
+                    _ => {
+                        let start = boundary(&model, rng.below(model.len() + 1));
+                        let end = boundary(&model, start + rng.below(4).min(model.len() - start));
+                        let text = [
+                            "a", "가", "xy
+", "",
+                        ][rng.below(4)];
+                        let set = buffer.replace(start..end, text).unwrap();
+                        if set.is_empty() {
+                            continue;
+                        }
+                        let mut next = model.clone();
+                        next.replace_range(start..end, text);
+                        states.truncate(at + 1);
+                        states.push(next);
+                        at += 1;
+                        if saved.is_some_and(|s| s > first + at - 1) {
+                            saved = None;
+                        }
+                        if states.len() > cap + 1 {
+                            states.remove(0);
+                            first += 1;
+                            at -= 1;
+                            if saved.is_some_and(|s| s < first) {
+                                saved = None;
+                            }
+                        }
+                    }
+                }
+                model = states[at].clone();
+                assert_eq!(buffer.text().to_string(), model);
+                assert_eq!(buffer.can_undo(), at > 0);
+                assert_eq!(buffer.can_redo(), at + 1 < states.len());
+                assert_eq!(buffer.is_saved(), saved == Some(first + at), "seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn limit_by_bytes_keeps_newest_step() {
+        let mut buffer = TextBuffer::new();
+        buffer.set_history_limit(HistoryLimit {
+            steps: 100,
+            bytes: 10,
+        });
+        buffer.insert(0, "aaaa").unwrap();
+        buffer.insert(4, "bbbb").unwrap();
+        buffer.insert(8, "cccc").unwrap();
+        // 4 + 4 + 4 > 10, so the oldest is gone
+        assert!(buffer.undo().is_some());
+        assert!(buffer.undo().is_some());
+        assert!(buffer.undo().is_none());
+        assert_eq!(buffer.text().to_string(), "aaaa");
+        buffer.redo();
+        buffer.redo();
+        buffer.insert(12, &"x".repeat(50)).unwrap();
+        // one big step stays undoable, the rest fell off
+        assert!(buffer.undo().is_some());
+        assert!(buffer.undo().is_none());
+        assert_eq!(buffer.text().to_string(), "aaaabbbbcccc");
+    }
+
+    #[test]
+    fn saved_step_dropped_reads_unsaved() {
+        let mut buffer = TextBuffer::new();
+        buffer.set_history_limit(HistoryLimit {
+            steps: 2,
+            bytes: usize::MAX,
+        });
+        buffer.insert(0, "a").unwrap();
+        buffer.mark_saved();
+        buffer.insert(1, "b").unwrap();
+        buffer.insert(2, "c").unwrap();
+        buffer.insert(3, "d").unwrap();
+        buffer.undo();
+        buffer.undo();
+        assert!(!buffer.is_saved());
+        assert_eq!(buffer.text().to_string(), "ab");
     }
 
     struct Rng(u64);

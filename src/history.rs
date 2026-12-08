@@ -12,16 +12,47 @@ pub(crate) struct Step {
     pub open: bool,
 }
 
+impl Step {
+    /// text bytes this step keeps for undo and redo.
+    fn bytes(&self) -> usize {
+        self.changes
+            .iter()
+            .map(|c| c.deleted.len() + c.inserted.len())
+            .sum()
+    }
+}
+
+/// how much undo a buffer keeps. the oldest steps go first. the newest
+/// step always stays, so one huge edit can still be undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryLimit {
+    /// most undo steps kept.
+    pub steps: usize,
+    /// most text bytes kept across undo steps.
+    pub bytes: usize,
+}
+
+impl Default for HistoryLimit {
+    fn default() -> Self {
+        Self {
+            steps: 10_000,
+            bytes: 64 << 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
     next_id: u64,
     saved: u64,
+    /// state under the oldest kept step. root until old steps are dropped.
+    base: u64,
+    /// bytes held by `undo`.
+    undo_bytes: usize,
+    limit: HistoryLimit,
 }
-
-/// state with nothing applied.
-const ROOT: u64 = 0;
 
 impl History {
     fn take_id(&mut self) -> u64 {
@@ -31,7 +62,7 @@ impl History {
 
     /// id of the state the text is in now.
     pub fn state(&self) -> u64 {
-        self.undo.last().map_or(ROOT, |s| s.id)
+        self.undo.last().map_or(self.base, |s| s.id)
     }
 
     /// marks a state as what is on disk. it may be an older state than
@@ -48,6 +79,11 @@ impl History {
     pub fn record(&mut self, changes: Vec<Change>, join: bool) {
         self.redo.clear();
         let id = self.take_id();
+        let added: usize = changes
+            .iter()
+            .map(|c| c.deleted.len() + c.inserted.len())
+            .sum();
+        self.undo_bytes += added;
         match self.undo.last_mut() {
             Some(last) if join && last.open => {
                 last.changes.extend(changes);
@@ -60,6 +96,31 @@ impl History {
                 open: join,
             }),
         }
+        self.trim();
+    }
+
+    pub fn limit(&self) -> HistoryLimit {
+        self.limit
+    }
+
+    pub fn set_limit(&mut self, limit: HistoryLimit) {
+        self.limit = limit;
+        self.trim();
+    }
+
+    /// drops the oldest steps past the limit. the state under a dropped
+    /// step becomes the base, so a save made there still reads as saved.
+    fn trim(&mut self) {
+        let mut cut = 0;
+        while self.undo.len() - cut > 1
+            && (self.undo.len() - cut > self.limit.steps || self.undo_bytes > self.limit.bytes)
+        {
+            let step = &self.undo[cut];
+            self.undo_bytes -= step.bytes();
+            self.base = step.id;
+            cut += 1;
+        }
+        self.undo.drain(..cut);
     }
 
     /// stops the last step from taking more joins.
@@ -72,6 +133,7 @@ impl History {
     /// changes that undo the last step, in apply order.
     pub fn undo(&mut self) -> Option<Vec<Change>> {
         let mut step = self.undo.pop()?;
+        self.undo_bytes -= step.bytes();
         step.open = false;
         let back = step.changes.iter().rev().map(Change::inverted).collect();
         self.redo.push(step);
@@ -82,6 +144,7 @@ impl History {
     pub fn redo(&mut self) -> Option<Vec<Change>> {
         let step = self.redo.pop()?;
         let forward = step.changes.clone();
+        self.undo_bytes += step.bytes();
         self.undo.push(step);
         Some(forward)
     }

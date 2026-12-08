@@ -26,6 +26,7 @@ mod snapshot;
 pub use buffer::{SavePoint, TextBuffer, Transaction};
 pub use edit::{Anchor, Bias, Change, ChangeSet};
 pub use error::Error;
+pub use history::HistoryLimit;
 pub use piece_tree::Chunks;
 pub use position::{Encoding, Point};
 pub use snapshot::{Lines, Revision, TextSnapshot};
